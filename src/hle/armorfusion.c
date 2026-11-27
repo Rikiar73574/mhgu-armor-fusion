@@ -39,18 +39,26 @@
 #define FN_MESSAGE      0x75bc7cu
 #define FN_DIALOG_TEXT  0x75bac0u
 #define G_FACILITY      0x1a99458u
+#define FN_IS_ARMOR     0x2daeb8u
+#define FN_WEAPON_MODEL  0x487454u
+#define FN_FUSE         0x348f00u
+#define FN_SELECTABLE   0x349e6cu
+#define FN_UNFUSE_VALID 0x348e24u
+#define FN_UNFUSE       0x3491e4u
+#define FN_REFRESH      0x34864cu
 #define FN_DRAW_VIEW    0xa88238u
 
 enum { COORDINATE_KEEP = (1u << 0) | (1u << 1) | (1u << 4) | (1u << 10) };
 
 static uint32_t active_ui, context_ui;
-static enum { IDLE, MATERIALS, RELEASE_CONFIRM, CONFIRM, APPROVED } phase;
+static enum { IDLE, MATERIALS, RELEASE_CONFIRM, CONFIRM, APPROVED, PAID } phase;
 static FusionSelection selected[FUSION_MAX_MATERIALS];
 static size_t selected_count;
 static uint32_t opened_zenny;
 static uint32_t coordinate_visibility, common_picker_ui, common_picker_visibility;
 static FusionPlan approved_plan;
-static uint32_t fusion_label;
+static uint32_t fusion_label, weapon_label, weapon_fuse_label, weapon_undo_label;
+static bool weapon_mode;
 static uint32_t fusion_question;
 static uint32_t smith_context;
 static FusionPiece opened_base, opened_appearance;
@@ -364,7 +372,8 @@ static bool pieces(Cpu *c, uint32_t ui, FusionPiece *base, FusionPiece *appearan
     if (!*base_record || !*appearance_record) return false;
     *base = decode_piece(*base_record, base_index);
     *appearance = decode_piece(*appearance_record, appearance_index);
-    return base->slot >= 1 && base->slot <= 5 && appearance->slot >= 1 && appearance->slot <= 5;
+    return weapon_mode ? fusion_weapon_type(base->slot) && fusion_weapon_type(appearance->slot)
+                       : base->slot >= 1 && base->slot <= 5 && appearance->slot >= 1 && appearance->slot <= 5;
 }
 
 static uint32_t inventory(void *context, uint16_t id) {
@@ -410,8 +419,11 @@ static void validity(Cpu *c) {
         // flag lookup at 0x340c84..ca0, including the late Deviant unlock.
         // Clear these progression gates only for a catalog-recognized owned
         // hunter piece. Empty/type/sex/already-fused/decorations bits remain.
-        if (piece.slot >= 1 && piece.slot <= 5 && fusion_classify(&piece) &&
-            piece.rank >= FUSION_LR && piece.rank <= FUSION_G) c->r[0] &= ~0x18u;
+        if (weapon_mode) {
+            if (fusion_weapon_type(piece.slot) && fusion_classify(&piece)) c->r[0] &= ~0x1au;
+            else c->r[0] |= 0x10;
+        } else if (piece.slot >= 1 && piece.slot <= 5 && fusion_classify(&piece) &&
+                   piece.rank >= FUSION_LR && piece.rank <= FUSION_G) c->r[0] &= ~0x18u;
     }
 }
 
@@ -456,10 +468,87 @@ static void pair(Cpu *c) {
 
 static void quote(Cpu *c) {
     uint32_t output = LD32(c->r[13]);
-    fnhook_call_original(c, FN_QUOTE);
-    // Native confirmation no longer asks for a fixed fusion token. Its zenny
-    // fee is preserved; the separate material chooser shows the actual recipe.
+    if (scope() && weapon_mode) {
+        FusionPiece base = decode_piece(c->r[1], 0), appearance = decode_piece(c->r[2], 0);
+        FusionRecipe recipe;
+        static const uint32_t fees[] = {0, 1000, 5000, 10000};
+        uint32_t fee = fusion_recipe(&base, &appearance, &recipe) && base.rank == appearance.rank
+                     ? fees[appearance.rank] : 0;
+        if (c->r[3]) ST32(c->r[3], fee);
+        c->r[0] = 0;
+    } else fnhook_call_original(c, FN_QUOTE);
     if (scope() && output) { ST16(output, 0); ST16(output + 2, 0); }
+}
+
+// The appearance weapon stays in the box. Only the two native appearance
+// fields change; decorations, bowgun customization and Kinsects stay intact.
+static void fuse(Cpu *c) {
+    if (!scope() || !weapon_mode) { fnhook_call_original(c, FN_FUSE); return; }
+    uint32_t box = c->r[0], domain = c->r[1], index = c->r[2], donor_index = c->r[3];
+    if (phase != PAID || domain || index != opened_base.box_index || donor_index != opened_appearance.box_index)
+        FATAL("weapon fusion: equipment commit without approved payment");
+    uint32_t base = guest_call4(c, FN_BOX_RECORD, box, 0, index, 0);
+    uint32_t donor = guest_call4(c, FN_BOX_RECORD, box, 0, donor_index, 0);
+    ST16(base + 8, LD16(donor + 6));
+    ST16(base + 4, (LD16(base + 4) & ~0x7c00u) | ((LD16(donor + 4) << 5) & 0x7c00u));
+    guest_call4(c, FN_REFRESH, box, 0, index, 0);
+    phase = IDLE; c->r[0] = 0;
+}
+
+static bool weapon_undoable(Cpu *c, uint32_t box, unsigned row) {
+    // Native Undo uses the sorted box index. It needs no free slot: the
+    // appearance weapon was retained rather than consumed.
+    uint32_t index = LD16(box + 0x35b80 + row * 8);
+    uint32_t record = index < 2000 ? guest_call4(c, FN_BOX_RECORD, box, 0, index, 0) : 0;
+    FusionPiece piece = record ? decode_piece(record, index) : (FusionPiece){0};
+    return record && fusion_weapon_type(piece.slot) && fusion_classify(&piece) && LD16(record + 8);
+}
+
+static void unfuse_valid(Cpu *c) {
+    if (scope() && weapon_mode && !c->r[1] && c->r[2] < 2000)
+        c->r[0] = weapon_undoable(c, c->r[0], c->r[2]) ? 1 : 5;
+    else fnhook_call_original(c, FN_UNFUSE_VALID);
+}
+
+static void selectable(Cpu *c) {
+    uint32_t box = c->r[0];
+    bool weapons = scope() && weapon_mode && !c->r[1] && c->r[2] == 12;
+    fnhook_call_original(c, FN_SELECTABLE);
+    if (weapons)
+        for (unsigned i = 0; i < 2000; ++i) ST8(box + 0x399fc + i, weapon_undoable(c, box, i));
+}
+
+static void unfuse(Cpu *c) {
+    uint32_t box = c->r[0], domain = c->r[1], index = c->r[2];
+    uint32_t record = domain == 0 ? guest_call4(c, FN_BOX_RECORD, box, domain, index, 0) : 0;
+    if (record && fusion_weapon_type(LD16(record + 4) & 31)) {
+        // Never call native separation for weapons: it would create a second
+        // copy of the appearance weapon, without its weapon-specific data.
+        ST16(record + 8, 0);
+        ST16(record + 4, LD16(record + 4) & ~0x7c00u);
+        guest_call4(c, FN_REFRESH, box, domain, index, 0);
+        c->r[0] = 0xffff;
+    } else fnhook_call_original(c, FN_UNFUSE);
+}
+
+static void preview_type(Cpu *c) {
+    if (weapon_mode && scope() && (c->r[14] == 0x8646f4 || c->r[14] == 0x864714) &&
+        c->r[0] && fusion_weapon_type(LD16(c->r[0] + 4) & 31)) {
+        c->r[0] = 1;
+    } else fnhook_call_original(c, FN_IS_ARMOR);
+}
+
+static void weapon_model(Cpu *c) {
+    uint32_t record = c->r[1];
+    if (record && fusion_weapon_type(LD16(record + 4) & 31) && LD16(record + 8)) {
+        // This routine only chooses model IDs. Its Glaive branch still reads
+        // the BASE Kinsect from +0x10. No gameplay lookup sees the copy.
+        uint16_t copy[22] __attribute__((aligned(4)));
+        memcpy(copy, G2H(record), sizeof copy);
+        copy[3] = copy[4];
+        c->r[1] = (uint32_t)(uintptr_t)copy;
+        fnhook_call_original(c, FN_WEAPON_MODEL);
+    } else fnhook_call_original(c, FN_WEAPON_MODEL);
 }
 
 static void picker_visibility(Cpu *c, bool hide) {
@@ -564,6 +653,7 @@ static void confirmation(Cpu *c) {
     if (snapshot(c, context_ui, &base, &appearance, &recipe, &fee, &native)) {
         opened_base = base; opened_appearance = appearance; opened_zenny = fee;
         snprintf(G2H(fusion_question), 96,
+            weapon_mode ? "Fuse these weapons for %uz?\r\nThe appearance weapon stays in your box." :
             "Fuse these pieces of armor for %uz?\r\nUse the selected monster materials.", fee);
         picker_visibility(c, true);
         phase = materials_open(c, parent_ui, recipe.category_id) ? MATERIALS : IDLE;
@@ -587,7 +677,7 @@ static void consume(Cpu *c) {
     for (size_t i = 0; i < approved_plan.count; ++i)
         guest_call4(c, FN_CONSUME, approved_plan.deductions[i].item_id, approved_plan.deductions[i].quantity, 0, 0);
     if (trace) LOG("[armor-fusion] selected materials consumed; continuing native equipment commit\n");
-    phase = IDLE;
+    phase = weapon_mode ? PAID : IDLE;
     c->r[0] = 0;
 }
 
@@ -610,6 +700,25 @@ static void update(Cpu *c) {
         ST16(ui + 0x15a, 1);
         ST16(ui + 0x15c, 2);
         ST32(ui + 0x120, 0); ST32(ui + 0x128, 0);
+        if (weapon_mode) {
+            ST32(ui + 0x114, weapon_fuse_label);
+            ST32(ui + 0x11c, weapon_undo_label);
+        }
+    }
+    if (ui == active_ui && weapon_mode && LD8(ui + 4) >= 2 && LD8(ui + 4) <= 3) {
+        uint32_t preview = LD32(ui + 0x74), box = LD32(G_EQUIP_BOX);
+        unsigned index = LD8(ui + 0x1c8) + LD8(ui + 0x1ca) *
+            (LD8(ui + 0x1c9) + LD8(ui + 0x1cb) * LD16(ui + 0x1cc));
+        if (LD8(ui + 0x66)) index = guest_call4(c, 0x343994, box, index, 0, 0);
+        uint32_t record = index < 2000 ? guest_call4(c, FN_BOX_RECORD, box, 0, index, 0) : 0;
+        unsigned type = record ? LD16(record + 4) & 31 : 0;
+        if (preview && fusion_weapon_type(type)) {
+            // Coordinate's native model selector accepts armor slots only.
+            // Enable its existing weapon display and supply the hovered model.
+            ST32(preview + 0x44, LD32(preview + 0x44) | 2);
+            ST32(preview + 0x48, type);
+            ST32(preview + 0x4c, guest_call4(c, 0x2db09c, record, 0, 0, 0));
+        }
     }
     context_ui = previous;
 }
@@ -625,7 +734,7 @@ static void smith_update(Cpu *c) {
         return;
     }
     unsigned row = LD8(ui + 0x1f71) + LD8(ui + 0x1f72) * LD16(ui + 0x1f74);
-    if (LD8(ui + 4) == 1 && row == 4 && confirm) {
+    if (LD8(ui + 4) == 1 && (row == 4 || row == 5) && confirm) {
         if (open_latched) return;
         open_latched = true;
         if (LD32(DTI_COORDINATE) != VT_DTI_COORDINATE || LD32(VT_DTI_COORDINATE + 8) != 0x20f210u) {
@@ -637,6 +746,7 @@ static void smith_update(Cpu *c) {
             parent_facility_flags[0] = LD8(parent_facility + 0x198);
             parent_facility_flags[1] = LD8(parent_facility + 0x199);
         }
+        weapon_mode = row == 5;
         suspend_parent(c, ui);
         uint32_t tasks = LD32(G_TASK_SYSTEM);
         active_ui = tasks ? guest_call4(c, FN_ALLOCATE, 0x200, 0x10, 0, 0) : 0;
@@ -663,20 +773,44 @@ static void smith_update(Cpu *c) {
     fnhook_call_original(c, FN_SMITH_UPDATE);
     smith_context = 0;
     if (LD8(ui + 4) == 1) {
-        if (trace && LD16(ui + 0x1f78) != 5) LOG("[armor-fusion] added forge menu row at %x\n", ui);
-        if (LD8(ui + 0x1f72) != 5 || LD16(ui + 0x1f78) != 5) ST16(ui + 0x1f74, 0);
-        ST8(ui + 0x1f72, 5);
+        if (trace && LD16(ui + 0x1f78) != 6) LOG("[armor-fusion] added forge menu row at %x\n", ui);
+        if (LD8(ui + 0x1f72) != 6 || LD16(ui + 0x1f78) != 6) ST16(ui + 0x1f74, 0);
+        ST8(ui + 0x1f72, 6);
         ST16(ui + 0x1f76, 1);
-        ST16(ui + 0x1f78, 5);
+        ST16(ui + 0x1f78, 6);
         // The native list model has layouts for 4/7/5/2 rows (types 7/8/9/10).
-        // Use its existing five-row layout alongside the five-row selector.
-        ST16(ui + 0x2d14, 9);
+        // Six selectable rows use the seven-row model with its last row hidden.
+        ST16(ui + 0x2d14, 8);
         ST32(ui + 0x2d38, 1);
         ST32(ui + 0x2d3c, fusion_label);
+        ST32(ui + 0x2d40, 1); ST32(ui + 0x2d44, weapon_label);
+        ST32(ui + 0x2d48, 0);
     }
 }
 
 static void dialog_text(Cpu *c) {
+    if (active_ui && weapon_mode && c->r[1] == 1 && c->r[2] == 37) {
+        const char *text = NULL;
+        switch (c->r[3]) {
+        case 19: text = "Fuse Weapons"; break;
+        case 20: text = "Undo Weapon Fusion"; break;
+        case 23: text = "Choose a base weapon. Its stats and Kinsect will stay the same."; break;
+        case 24: case 25: case 26: case 27: text = "Choose a supported hunter weapon."; break;
+        case 28: text = "Undo this weapon's current fusion first."; break;
+        case 30: case 40: case 41: case 42:
+            text = "Choose an appearance weapon. It will stay in your Equipment Box."; break;
+        case 31: case 32: case 33: case 34: case 35: case 77:
+            text = "Choose the same weapon class and LR, HR or G tier as the base."; break;
+        case 36: case 37: text = "Choose a different weapon appearance."; break;
+        case 61: case 62: text = "Choose the Weapon Fusion to undo."; break;
+        case 64: text = "Remove this weapon's fused appearance?"; break;
+        case 65: text = "Weapon Fusion undone. Both weapons remain in your Equipment Box."; break;
+        case 67: text = "Undo this appearance weapon's current fusion first."; break;
+        case 73: text = "Change a weapon's appearance using monster materials and zenny."; break;
+        case 74: text = "Remove a fused weapon appearance. No weapon is consumed or created."; break;
+        }
+        if (text) { c->r[0] = (uint32_t)(uintptr_t)text; return; }
+    }
     // 0x85e5bc -> 0x8429a4 -> 0x75bac0(category, group, index).
     // The normal cost branch in 0x8650f0 resolves table 0x183e554 row 30:
     // {group 37, message 43, format flags 6}. Live native message-widget
@@ -702,9 +836,9 @@ static void message(Cpu *c) {
     // The shared smithy help table continues after its four main entries.
     // Index four is {62,0}: a valid forge hint, but unrelated to fusion. Replace
     // precisely that lookup while the new main-menu row is highlighted.
-    if (smith_context && LD8(smith_context + 4) == 1 && c->r[1] == 14 && c->r[2] == 62 &&
-        LD8(smith_context + 0x1f71) == 4 && LD16(smith_context + 0x1f74) == 0) {
-        c->r[0] = fusion_label;
+    if (smith_context && LD8(smith_context + 4) == 1 && c->r[1] == 14 &&
+        LD8(smith_context + 0x1f71) >= 4 && LD16(smith_context + 0x1f74) == 0) {
+        c->r[0] = LD8(smith_context + 0x1f71) == 5 ? weapon_label : fusion_label;
         return;
     }
     fnhook_call_original(c, FN_MESSAGE);
@@ -761,10 +895,11 @@ void armorfusion_init(void) {
         {FN_DIALOG_TEXT, 0xe92d4070},
         {0x75d2b4, 0xe0800101}, {0x85e5bc, 0xe92d41f0}, {0x85e794, 0xe92d4830},
         {FN_DRAW_VIEW, 0xe590200cu},
+        {FN_SELECTABLE, 0xe92d4ff0}, {FN_UNFUSE_VALID, 0xe92d4bf0}, {FN_IS_ARMOR, 0xe1d000b4}, {FN_WEAPON_MODEL, 0xe92d4070}, {FN_FUSE, 0xe92d47f0}, {FN_UNFUSE, 0xe92d4bf0},
     };
     for (size_t i = 0; i < sizeof anchors / sizeof anchors[0]; ++i) {
         bool sensitive = anchors[i].addr == FN_CONFIRM || anchors[i].addr == FN_CONSUME ||
-            anchors[i].addr == FN_DIALOG_TEXT;
+            anchors[i].addr == FN_DIALOG_TEXT || anchors[i].addr == FN_IS_ARMOR;
         bool hooked = anchors[i].addr == FN_SMITH_UPDATE || anchors[i].addr == FN_UPDATE ||
             anchors[i].addr == FN_CLOSE || anchors[i].addr == FN_MESSAGE ||
             anchors[i].addr == FN_VALID || anchors[i].addr == FN_PAIR || anchors[i].addr == FN_QUOTE ||
@@ -777,6 +912,12 @@ void armorfusion_init(void) {
     }
     fusion_label = hle_alloc(32);
     memcpy(G2H(fusion_label), "Armor Fusion", sizeof "Armor Fusion");
+    weapon_label = hle_alloc(32);
+    memcpy(G2H(weapon_label), "Weapon Fusion", sizeof "Weapon Fusion");
+    weapon_fuse_label = hle_alloc(32);
+    memcpy(G2H(weapon_fuse_label), "Fuse Weapons", sizeof "Fuse Weapons");
+    weapon_undo_label = hle_alloc(32);
+    memcpy(G2H(weapon_undo_label), "Undo Weapon Fusion", sizeof "Undo Weapon Fusion");
     fusion_question = hle_alloc(96);
     memcpy(G2H(fusion_question), "Choose monster materials to fuse these armor pieces?",
         sizeof "Choose monster materials to fuse these armor pieces?");
@@ -793,6 +934,12 @@ void armorfusion_init(void) {
     fnhook_set(FN_SMITH_CLOSE, hle_register("armorfusion:smith_close", smith_close));
     fnhook_set(FN_SMITH_DTOR, hle_register("armorfusion:smith_dtor", smith_dtor));
     fnhook_set(FN_SMITH_DELETE, hle_register("armorfusion:smith_delete", smith_delete));
+    fnhook_set(FN_IS_ARMOR, hle_register("armorfusion:preview_type", preview_type));
+    fnhook_set(FN_WEAPON_MODEL, hle_register("armorfusion:weapon_model", weapon_model));
+    fnhook_set(FN_FUSE, hle_register("armorfusion:fuse", fuse));
+    fnhook_set(FN_SELECTABLE, hle_register("armorfusion:selectable", selectable));
+    fnhook_set(FN_UNFUSE_VALID, hle_register("armorfusion:unfuse_valid", unfuse_valid));
+    fnhook_set(FN_UNFUSE, hle_register("armorfusion:unfuse", unfuse));
     fnhook_set(FN_BLADEMASTER, hle_register("armorfusion:blademaster", blademaster));
     fnhook_set(FN_GUNNER, hle_register("armorfusion:gunner", gunner));
     fnhook_set(FN_CLASS_NARROW, hle_register("armorfusion:class_narrow", class_narrow));

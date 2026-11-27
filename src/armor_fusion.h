@@ -11,7 +11,7 @@ enum { FUSION_POINTS = 10, FUSION_MAX_MATERIALS = 10 };
 typedef struct {
     uint32_t box_index;
     uint16_t armor_id;
-    uint8_t slot;              // Native hunter armor categories 1..5.
+    uint8_t slot;              // Native armor slot 1..5 or hunter weapon class 7..21 (except 12).
     enum FusionRank rank;     // Armor tier, including Special Permit level progression.
     uint8_t level;             // Displayed upgrade level (one based).
 } FusionPiece;
@@ -50,6 +50,7 @@ bool fusion_plan(const FusionPiece *base, const FusionPiece *appearance,
 // Parsing or loading invalid bytes also invalidates the previous catalog.
 bool fusion_catalog_parse(const uint8_t *bytes, size_t size);
 bool fusion_catalog_load(void);
+bool fusion_weapon_type(unsigned type);
 bool fusion_classify(FusionPiece *piece);
 bool fusion_recipe(FusionPiece *base, FusionPiece *appearance, FusionRecipe *recipe);
 void armorfusion_init(void);

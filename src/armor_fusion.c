@@ -5,40 +5,48 @@
 #include "catalog.inc"
 #endif
 
-enum { ARMOR_LIMIT = 2048, ITEM_LIMIT = 4096, CATEGORY_LIMIT = 1024, MEMBER_LIMIT = 32768 };
+enum { ARMOR_LIMIT = 2048, ENTRY_LIMIT = 5888, ITEM_LIMIT = 4096, CATEGORY_LIMIT = 1024, MEMBER_LIMIT = 32768 };
 typedef struct { unsigned char rank, slots, min_level, max_level; uint16_t category; } Entry;
 typedef struct { uint16_t offset, count; } Category;
-static Entry entries[ARMOR_LIMIT][3];
+static Entry entries[ENTRY_LIMIT][3];
 static FusionMaterial members[MEMBER_LIMIT];
 static Category categories[CATEGORY_LIMIT];
 static bool catalog_ready;
 static unsigned u16(const unsigned char *p) { return p[0] | p[1] << 8; }
 static unsigned u32(const unsigned char *p) { return u16(p) | (uint32_t)u16(p + 2) << 16; }
 
+bool fusion_weapon_type(unsigned type) {
+    return type >= 7 && type <= 21 && type != 12;
+}
+
+static unsigned catalog_key(unsigned id, unsigned type) {
+    if (type >= 1 && type <= 5 && id < ARMOR_LIMIT) return id;
+    if (fusion_weapon_type(type) && id < 256) return ARMOR_LIMIT + (type - 7) * 256 + id;
+    return ENTRY_LIMIT;
+}
+
 static const Entry *entry_for(const FusionPiece *piece) {
-    unsigned level = piece->level;
+    unsigned level = piece->level, key = catalog_key(piece->armor_id, piece->slot);
+    if (key >= ENTRY_LIMIT) return NULL;
     for (int i = 0; i < 3; ++i) {
-        const Entry *e = &entries[piece->armor_id][i];
+        const Entry *e = &entries[key][i];
         if (e->rank && level >= e->min_level && level <= e->max_level) return e;
     }
     return NULL;
 }
 
 bool fusion_classify(FusionPiece *piece) {
-    if (!catalog_ready || !piece || piece->armor_id >= ARMOR_LIMIT || piece->slot < 1 || piece->slot > 5) return false;
+    if (!catalog_ready || !piece || !piece->armor_id) return false;
     const Entry *entry = entry_for(piece);
-    if (!entry || !(entry->slots & (1u << (piece->slot - 1)))) return false;
+    if (!entry || (piece->slot <= 5 && !(entry->slots & (1u << (piece->slot - 1))))) return false;
     piece->rank = entry->rank;
     return true;
 }
 
 bool fusion_recipe(FusionPiece *base, FusionPiece *appearance, FusionRecipe *recipe) {
-    if (!catalog_ready || !base || !appearance || !recipe || base->armor_id >= ARMOR_LIMIT ||
-        appearance->armor_id >= ARMOR_LIMIT || base->slot < 1 || base->slot > 5 ||
-        appearance->slot < 1 || appearance->slot > 5) return false;
+    if (!recipe || !fusion_classify(base) || !fusion_classify(appearance)) return false;
     const Entry *b = entry_for(base), *a = entry_for(appearance);
-    if (!b || !a || !(b->slots & (1u << (base->slot - 1))) ||
-        !(a->slots & (1u << (appearance->slot - 1))) || !a->category) return false;
+    if (!b || !a || !a->category) return false;
     base->rank = b->rank; appearance->rank = a->rank;
     const Category *category = categories + a->category;
     *recipe = (FusionRecipe){appearance->armor_id, a->category, a->rank,
@@ -51,23 +59,26 @@ bool fusion_catalog_parse(const uint8_t *bytes, size_t size) {
     memset(entries, 0, sizeof entries);
     memset(members, 0, sizeof members);
     memset(categories, 0, sizeof categories);
-    if (!bytes || size < 48 || memcmp(bytes, "AFUS", 4) || u32(bytes + 4) != 2) return false;
+    if (!bytes || size < 48 || memcmp(bytes, "AFUS", 4) || (u32(bytes + 4) != 2 && u32(bytes + 4) != 3)) return false;
     unsigned armor_count = u32(bytes + 8);
     size_t member_count = u32(bytes + 12);
     // Check count limits before multiplication, including on 32-bit ARM.
-    if (armor_count > ARMOR_LIMIT * 3 || member_count > MEMBER_LIMIT ||
+    if (armor_count > ENTRY_LIMIT * 3 || member_count > MEMBER_LIMIT ||
         size != 48 + (size_t)armor_count * 12 + member_count * 8) return false;
     const uint8_t *row = bytes + 48;
     unsigned previous = 0;
     bool ok = true;
     for (unsigned i = 0; ok && i < armor_count; ++i, row += 12) {
         unsigned id = u16(row), category = u16(row + 6), points = u16(row + 8);
-        unsigned key = id * 256u + row[2];
-        ok = id && key > previous && id < ARMOR_LIMIT && row[2] && row[3] >= row[2] &&
-            row[4] >= 1 && row[4] <= 3 && row[5] && !(row[5] & ~31) && category < CATEGORY_LIMIT &&
-            (category ? points == FUSION_POINTS : points == 0) && !u16(row + 10);
+        unsigned type = u16(row + 10), index = catalog_key(id, type ? type : 1);
+        unsigned key = index * 256u + row[2];
+        bool domain = type ? u32(bytes + 4) == 3 && fusion_weapon_type(type) && !row[5] && row[3] <= 32
+                           : row[5] && !(row[5] & ~31);
+        ok = id && key > previous && index < ENTRY_LIMIT && row[2] && row[3] >= row[2] &&
+            row[4] >= 1 && row[4] <= 3 && domain && category < CATEGORY_LIMIT &&
+            (category ? points == FUSION_POINTS : points == 0);
         if (ok) {
-            Entry *e = entries[id];
+            Entry *e = entries[index];
             int slot = 0;
             while (slot < 3 && e[slot].rank) ++slot;
             if (slot == 3 || (slot && e[slot - 1].max_level >= row[2])) ok = false;
@@ -108,7 +119,7 @@ bool fusion_plan(const FusionPiece *base, const FusionPiece *appearance,
     if (!out) return false;
     memset(out, 0, sizeof *out);
     if (!base || !appearance || !base->armor_id || !appearance->armor_id ||
-        base->slot < 1 || base->slot > 5 || base->slot != appearance->slot ||
+        (!(base->slot >= 1 && base->slot <= 5) && !fusion_weapon_type(base->slot)) || base->slot != appearance->slot ||
         base->box_index == appearance->box_index || base->armor_id == appearance->armor_id)
         return false;
     if (!valid_rank(base->rank) || !valid_rank(appearance->rank)) return false;

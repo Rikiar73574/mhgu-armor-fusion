@@ -36,10 +36,32 @@ G_ONLY_SPECIAL_PERMIT = frozenset(range(1108, 1120))
 SPECIFIC_CRAFT_CATEGORIES = {422: 105, 778: 40, 879: 322, 880: 322,
                              1044: 259, 1045: 259, 1046: 259, 1047: 259}
 RANKS = ("LR", "HR", "G")
+WEAPON_STRIDES = {0:33, 1:33, 2:33, 3:33, 4:32, 6:32, 7:33,
+                  8:34, 9:34, 10:33, 11:34, 12:33, 13:34, 14:34}
+WEAPON_FORMATS = {}
+for kind, stride in WEAPON_STRIDES.items():
+    WEAPON_FORMATS[f"weapon{kind:02}BaseData.w{kind:02}d"] = (bytes.fromhex("66660640"), stride)
+    WEAPON_FORMATS[f"weaponProcessW{kind:02}.wpd"] = (bytes.fromhex("0000803f"), 32)
+    WEAPON_FORMATS[f"weaponCreateW{kind:02}.wcd"] = (bytes.fromhex("0000803f"), 38)
+
+
+def weapon_ranges(row):
+    # Match armor's rarity tiers, rather than changing a normal weapon's tier
+    # whenever an upgrade starts requiring higher-rank materials. The two
+    # level counts distinguish original and G-only Special Permit weapons.
+    rarity, old_levels, g_levels = row[11] + 1, row[9], row[10]
+    maximum = old_levels + g_levels
+    if not 1 <= rarity <= 11 or not 1 <= maximum <= 32:
+        return []
+    if rarity == 11:
+        return ([(1, old_levels, "HR")] if old_levels else []) + (
+            [(old_levels + 1, maximum, "G")] if g_levels else [])
+    rank = "LR" if rarity <= 3 else "HR" if rarity <= 7 else "G"
+    return [(1, maximum, rank)]
 
 
 def records(raw: bytes, name: str) -> list[bytes]:
-    version, stride = FORMATS[name]
+    version, stride = (FORMATS | WEAPON_FORMATS)[name]
     if len(raw) < 8 or raw[:4] != version:
         raise ValueError(f"{name}: unsupported or missing version header")
     count, = struct.unpack_from("<I", raw, 4)
@@ -173,9 +195,57 @@ def audit(tables: dict[str, bytes]) -> dict:
         if not slot_mask:
             rank_recipes = []
         result.append({"armor_id": armor_id, "slot_mask": slot_mask, "rank_recipes": rank_recipes})
+    weapons = []
+    for kind in WEAPON_STRIDES:
+        name = f"weapon{kind:02}BaseData.w{kind:02}d"
+        if name not in tables:
+            continue
+        bases = unique_records(records(tables[name], name), name)
+        name = f"weaponProcessW{kind:02}.wpd"
+        processes = defaultdict(list)
+        ingredients = defaultdict(list)
+        for row in records(tables[name], name):
+            weapon_id, level = struct.unpack_from("<HH", row)
+            category = struct.unpack_from("<H", row, 16)[0]
+            if category:
+                processes[weapon_id].append((level, category))
+            for offset in (4, 7, 10, 13):
+                item_id, = struct.unpack_from("<H", row, offset)
+                if item_id:
+                    ingredients[weapon_id].append((0, item_categories[item_id]))
+        name = f"weaponCreateW{kind:02}.wcd"
+        crafts = defaultdict(list)
+        for row in records(tables[name], name):
+            weapon_id, = struct.unpack_from("<H", row, 2)
+            for offset in (6, 10, 14, 18):
+                item_id, quantity, flags = struct.unpack_from("<HBB", row, offset)
+                if item_id:
+                    ingredients[weapon_id].append((flags, item_categories[item_id]))
+                    crafts[weapon_id].append(item_categories[item_id])
+        for weapon_id, row in sorted(bases.items()):
+            if not weapon_id:
+                continue
+            recipes = []
+            for minimum, maximum, tier in weapon_ranges(row):
+                category = recipe_category(0, tier, sorted(processes[weapon_id]),
+                    ingredients[weapon_id], categories, members, maximum)
+                if not category:
+                    # Some key materials belong to both bone and horn pools.
+                    # Use their common native category across the recipe.
+                    pools = [{cat for cat in cats if eligible(cat, tier, categories, members)}
+                             for cats in crafts[weapon_id]]
+                    pools = [pool for pool in pools if pool]
+                    common = set.intersection(*pools) if pools else set()
+                    if len(common) == 1:
+                        category = common.pop()
+                recipes.append(dict(min_level=minimum, max_level=maximum,
+                                    rank=tier, category_id=category))
+            weapons.append(dict(armor_id=weapon_id, slot_mask=0,
+                                weapon_type=kind + 7, rank_recipes=recipes))
     return {
-        "schema": 2,
-        "source_sha256": {name: hashlib.sha256(tables[name]).hexdigest() for name in FORMATS},
+        "schema": 3 if weapons else 2,
+        "weapons": weapons,
+        "source_sha256": {name: hashlib.sha256(tables[name]).hexdigest() for name in tables},
         "armor": result,
         "categories": [
             {"category_id": cat, "material_rank": RANKS[categories[cat][6]],
@@ -186,23 +256,23 @@ def audit(tables: dict[str, bytes]) -> dict:
 
 
 def binary_catalog(result: dict) -> bytes:
-    """AFUS v2: 48-byte header, 12-byte armor entries and 8-byte members.
+    """AFUS v2/v3: 48-byte header, 12-byte equipment entries and 8-byte members.
 
-    Header <4sIII32s>: magic, version2, armor-entry count, member count, digest.
+    Header <4sIII32s>: magic, version, equipment-entry count, member count, digest.
     Armor <HBBBBHHH>: ID, min/max display level, rank1..3, slot mask bits0..4,
-    category ID, required points, reserved0. Category/points0 means base-only.
+    category ID, required points, native weapon type (v3 only; zero for armor). Category/points0 means base-only.
     Members <HHB3x>: category ID, item ID, unchanged native point value.
-    Entries sorted by (armor ID, minimum level); ranges never overlap.
+    Entries sorted by (weapon type, equipment ID, minimum level); ranges never overlap.
     """
     ranks = {rank: i + 1 for i, rank in enumerate(RANKS)}
     categories = {row["category_id"]: row for row in result["categories"]}
     entries, used = [], set()
-    for row in result["armor"]:
+    for row in result["armor"] + result.get("weapons", []):
         previous = 0
         for recipe in row["rank_recipes"]:
             rank, category_id = recipe["rank"], recipe["category_id"]
             minimum, maximum = recipe["min_level"], recipe["max_level"]
-            if not previous < minimum <= maximum <= 255 or rank not in ranks or not row["slot_mask"]:
+            if not previous < minimum <= maximum <= 255 or rank not in ranks or not (row["slot_mask"] or row.get("weapon_type")):
                 raise ValueError(f"invalid armor level interval {row['armor_id']}")
             previous = maximum
             if category_id:
@@ -211,12 +281,12 @@ def binary_catalog(result: dict) -> bytes:
                 used.add(category_id)
             entries.append(struct.pack("<HBBBBHHH", row["armor_id"], minimum, maximum,
                                        ranks[rank], row["slot_mask"], category_id,
-                                       10 if category_id else 0, 0))
+                                       10 if category_id else 0, row.get("weapon_type", 0)))
     materials = [struct.pack("<HHB3x", category_id, item["item_id"], item["points"])
                  for category_id in sorted(used) for item in categories[category_id]["items"]]
     digest = hashlib.sha256(b"".join(bytes.fromhex(value) for _, value in
                                    sorted(result["source_sha256"].items()))).digest()
-    return b"AFUS" + struct.pack("<III", 2, len(entries), len(materials)) + digest + b"".join(entries + materials)
+    return b"AFUS" + struct.pack("<III", result["schema"], len(entries), len(materials)) + digest + b"".join(entries + materials)
 
 
 def main() -> None:
@@ -225,7 +295,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--binary", type=Path)
     args = parser.parse_args()
-    result = audit({name: (args.table_dir / name).read_bytes() for name in FORMATS})
+    result = audit({name: (args.table_dir / name).read_bytes() for name in FORMATS | WEAPON_FORMATS})
     args.output.write_text(json.dumps(result, indent=2) + "\n")
     if args.binary:
         args.binary.write_bytes(binary_catalog(result))

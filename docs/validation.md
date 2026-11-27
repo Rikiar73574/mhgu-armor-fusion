@@ -300,3 +300,38 @@ all 16 Fusion hooks were installed. These checks used a separate Wine prefix,
 Xvfb, loopback-only network and private software Vulkan renderer, without
 controlling or restarting the user's game. The installed main files match these
 exact tested candidate NRO hashes; the original files/load order were backed up.
+
+## Weapon Fusion - 27 November 2026
+
+Candidate NRO SHA-256: `53371bc30132119896ca032191a8502f8924377cc6fdff0ebbee36bd53be5007`.
+
+Weapon Fusion retains the appearance weapon. Testing used copied saves, a
+separate Xvfb display and a private network namespace; the main game was untouched.
+
+- Native forge entry, weapon selection, preview, material picker and confirmation
+  completed a Petrified Blade / Iron Sword fusion. Exactly 10 Iron Ore and
+  1,000z were deducted. Only the base's appearance fields changed; the donor
+  and every other equipment record were unchanged.
+- Native Undo selected the fused weapon and confirmed successfully. It restored
+  the original base bytes without changing money, items, equipment count or
+  donor data. Attack, defense, health and resistances remained identical.
+- A checkpoint encoded from the paid transaction snapshot reloaded with the
+  appearance intact. This verifies record persistence, not the native Save menu.
+- The equipped Iron Sword appearance rendered in town and singleplayer quest
+  101, including drawn-weapon animation, while retaining the Petrified Blade
+  record and stats. HD Textures v4, HD UI v4 and the HD hunter font were loaded.
+  Rendering was 2560x1440 in a 960x540 isolated window; screenshots capture that
+  window, not a full-resolution framebuffer.
+- Compiled ARM tests exercised the native model routine for all 14 hunter weapon
+  classes, retained the base Kinsect, preserved decorations and donor records,
+  and checked undo without duplication or a free box slot. Policy tests cover
+  class/rank rejection; recipe generation covers all 1,592 weapon families.
+- All C policy checks, 23 metadata tests, 3 packaging tests and the ARM bridge,
+  lifecycle, armor regression and weapon transaction tests passed.
+
+Weapon multiplayer, native Windows/Android execution and every live weapon
+class have **not** been validated in this pass. Earlier armor multiplayer
+results above must not be treated as Weapon Fusion multiplayer evidence.
+
+Screenshots: [native undo confirmation](screenshots/weapon-undo.png),
+[drawn weapon in an HD-textured quest](screenshots/weapon-quest.png).
