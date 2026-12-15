@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 from test_fusion_materials import fixture
+from fusion_materials import WEAPON_FORMATS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,6 +17,7 @@ class CatalogInputsTest(unittest.TestCase):
         table = game / "romfs/nativeNX/table"
         table.mkdir(parents=True)
         data = fixture()
+        data.update({name: version + bytes(4) for name, (version, _) in WEAPON_FORMATS.items()})
         item = bytearray(data["itemData.itm"])
         item[8 + 27] = points
         data["itemData.itm"] = item

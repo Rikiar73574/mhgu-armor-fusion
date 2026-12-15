@@ -1,11 +1,11 @@
-# Native Armor Fusion for MHGURecomp
+# Native Armor and Weapon Fusion for MHGURecomp
 
 A standalone Forge plugin port of the native Armor Fusion implementation from
 MHGURecomp-fork commit `98ec08f`.
 
 **[Download the latest release](https://github.com/Rikiar73574/mhgu-armor-fusion/releases/latest)**
 
-[Hunter's Compendium companion mod](https://github.com/Rikiar73574/mhgu-compendium)
+[MHGU Utility companion mod](https://github.com/Rikiar73574/mhgu-utility)
 
 - Native smithy menus, material picker, rank/slot checks, fees and separation.
 - Cross-class appearances retain the base armor's Blademaster/Gunner eligibility.
@@ -56,6 +56,32 @@ base to its donor's class again. Automated native-helper tests and the
 [validation record](docs/validation.md) cover paid cross-class fusion,
 separation, save/reload, previews and a two-client shared quest. The record
 identifies the exact tested artifacts and the separate startup-compatibility pass.
+
+## Weapon Fusion
+
+Available on the development branch; not yet included in the latest release.
+See the [validation record](docs/validation.md#weapon-fusion---27-november-2026)
+for tested behavior and remaining coverage.
+
+The smithy's **Weapon Fusion** entry uses the native equipment selector,
+preview, material picker and confirmation dialog. Choose an owned base weapon
+and an owned appearance weapon from the same weapon class and rank tier.
+
+- The base keeps its attack, sharpness, affinity, element, slots, decorations,
+  bowgun customization and Kinsect. Only its model changes.
+- The appearance weapon stays in your Equipment Box, unchanged.
+- Fusion costs **10 material points** from the appearance weapon's native
+  recipe category, plus **1,000z (LR), 5,000z (HR), or 10,000z (G)**.
+- **Undo Weapon Fusion** removes the appearance for free. It does not consume,
+  restore or duplicate a weapon, and does not require an empty box slot.
+- All 14 hunter weapon classes are supported. Rarity 1–3 is LR, 4–7 is HR,
+  and 8–10 is G; original Special Permit weapons move from HR to G at their
+  G-rank upgrade boundary. LR, HR and G cannot be mixed.
+
+Appearance IDs use the native save fields, so no sidecar save is required.
+Keep the plugin enabled to render weapon appearances; an unmodded client uses
+its ordinary weapon model. Weapon Fusion does not provide compatibility with
+other mods that replace these same native weapon-model or fusion functions.
 
 ## Other plugins
 

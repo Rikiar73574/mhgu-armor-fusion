@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from fusion_materials import FORMATS
+from fusion_materials import FORMATS, WEAPON_FORMATS
 
 
 def verify_inputs(table_dir: Path, output: Path) -> None:
@@ -13,7 +13,7 @@ def verify_inputs(table_dir: Path, output: Path) -> None:
         "table_dir": str(source),
         "source_sha256": {
             name: hashlib.sha256((source / name).read_bytes()).hexdigest()
-            for name in sorted(FORMATS)
+            for name in sorted(FORMATS | WEAPON_FORMATS)
         },
     }
     data = (json.dumps(state, indent=2) + "\n").encode()

@@ -1,7 +1,7 @@
 import struct
 import unittest
 
-from fusion_materials import FORMATS, audit, binary_catalog, records
+from fusion_materials import FORMATS, WEAPON_FORMATS, audit, binary_catalog, records, weapon_ranges
 
 
 def table(name, rows):
@@ -58,6 +58,68 @@ class FusionMaterialsTest(unittest.TestCase):
         struct.pack_into("<H", item, 28, 1)
         data["itemData.itm"] = table("itemData.itm", [data["itemData.itm"][8:], item])
         return data
+
+    def test_weapon_rank_ranges(self):
+        row = bytearray(33)
+        row[9:12] = bytes((4, 2, 0))
+        for rarity, rank in ((1, "LR"), (3, "LR"), (4, "HR"), (7, "HR"), (8, "G"), (10, "G")):
+            row[11] = rarity - 1
+            self.assertEqual(weapon_ranges(row), [(1, 6, rank)])
+        row[9:12] = bytes((10, 5, 10))
+        self.assertEqual(weapon_ranges(row), [(1, 10, "HR"), (11, 15, "G")])
+        row[9] = 0
+        self.assertEqual(weapon_ranges(row), [(1, 5, "G")])
+        row[10] = 33
+        self.assertEqual(weapon_ranges(row), [])
+
+    def test_weapon_namespace_and_native_material_points(self):
+        data = fixture()
+        for kind in (0, 1):
+            for name, (version, size) in WEAPON_FORMATS.items():
+                if name not in (f"weapon{kind:02}BaseData.w{kind:02}d", f"weaponProcessW{kind:02}.wpd", f"weaponCreateW{kind:02}.wcd"):
+                    continue
+                row = bytearray(size)
+                if "Base" in name:
+                    struct.pack_into("<I", row, 0, 150)
+                    row[9] = 3
+                elif "Process" in name:
+                    struct.pack_into("<HH", row, 0, 150, 2)
+                    struct.pack_into("<H", row, 16, 197)
+                else:
+                    struct.pack_into("<H", row, 2, 150)
+                    struct.pack_into("<HBB", row, 6, 1202, 3, 2)
+                data[name] = version + struct.pack("<I", 1) + row
+        result = audit(data)
+        self.assertEqual([w["weapon_type"] for w in result["weapons"]], [7, 8])
+        self.assertTrue(all(w["rank_recipes"] == [dict(min_level=1, max_level=3, rank="LR", category_id=197)] for w in result["weapons"]))
+        raw = binary_catalog(result)
+        self.assertEqual(struct.unpack_from("<I", raw, 4)[0], 3)
+        count = struct.unpack_from("<I", raw, 8)[0]
+        entries = list(struct.iter_unpack("<HBBBBHHH", raw[48:48+count*12]))
+        self.assertEqual([(r[0], r[7]) for r in entries], [(150, 0), (151, 0), (150, 7), (150, 8)])
+        self.assertTrue(all(r[6] == 10 for r in entries))
+
+    def test_weapon_ambiguous_key_uses_category_shared_by_craft(self):
+        data = fixture()
+        categories = bytearray(data["itemCategoryTypeData.ict"])
+        categories[21] = 0
+        data["itemCategoryTypeData.ict"] = categories
+        item = bytearray(data["itemData.itm"][8:])
+        struct.pack_into("<H", item, 30, 198)
+        second = bytearray(item)
+        struct.pack_into("<I", second, 0, 1203)
+        struct.pack_into("<H", second, 30, 0)
+        data["itemData.itm"] = table("itemData.itm", [item, second])
+        base = bytearray(33)
+        struct.pack_into("<I", base, 0, 1)
+        base[9] = 3
+        craft = bytearray(38)
+        struct.pack_into("<H", craft, 2, 1)
+        struct.pack_into("<HBB", craft, 6, 1202, 2, 2)
+        struct.pack_into("<HBB", craft, 10, 1203, 3, 0)
+        for name, rows in (("weapon00BaseData.w00d", [base]), ("weaponProcessW00.wpd", []), ("weaponCreateW00.wcd", [craft])):
+            data[name] = WEAPON_FORMATS[name][0] + struct.pack("<I", len(rows)) + b"".join(rows)
+        self.assertEqual(audit(data)["weapons"][0]["rank_recipes"][0]["category_id"], 197)
 
     def test_paired_ids_not_series_display_order(self):
         result = audit(fixture())

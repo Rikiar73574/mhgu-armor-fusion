@@ -129,6 +129,91 @@ def main():
     assert m.call(hooks[0x340d60], ui + 0x80, record, donor_record, 1) == 0x21, 'non-hunter mode pair relaxed'
     print('Compiled ARM pair hook: class bit relaxed only in owned hunter fusion; unrelated restrictions and rank/slot gates preserved PASS')
 
+    # Execute the real model-selection body with synthetic resource metadata.
+    # Only resource loads and model assignment are intercepted, not the native
+    # hunter/weapon/Kinsect branches or our compiled model adapter.
+    model_calls, refresh_calls = [], []
+    for ident in (1, 2, 3):
+        obj = objects + ident * 0x200
+        fn = IMPORTS + 0x700 + ident * 8
+        m.u.mem_write(fn, struct.pack('<II', 0xe3a00000 | (100 + ident), 0xe12fff1e))
+        m.write32(obj + 0x20 + 0x30, fn)
+    kinsect = objects + 0x1000
+    m.write32(kinsect + 12, 777)
+
+    def weapon_external(u, address, size, context):
+        if address == 0x349e6c:
+            result = 0  # The wrapper replaces the native armor-only bitmap.
+        elif address == 0x4899fc:
+            model_calls.append((u.reg_read(UC_ARM_REG_R1), u.reg_read(UC_ARM_REG_R2)))
+            result = 0
+        elif address == 0x33f518:
+            assert u.reg_read(UC_ARM_REG_R1) == 17, 'appearance replaced the base Kinsect'
+            result = kinsect
+        elif address == 0x343894:
+            index = u.reg_read(UC_ARM_REG_R2)
+            assert index in (10, 11)
+            result = record if index == 10 else donor_record
+        elif address == 0x34864c:
+            refresh_calls.append(u.reg_read(UC_ARM_REG_R2))
+            result = 0
+        else:
+            return
+        u.reg_write(UC_ARM_REG_R0, result)
+        u.reg_write(UC_ARM_REG_PC, u.reg_read(UC_ARM_REG_LR))
+
+    m.u.hook_add(UC_HOOK_CODE, weapon_external)
+    weapon_types = tuple(t for t in range(7, 22) if t != 12)
+    for weapon_type in weapon_types:
+        data = bytearray(range(44))
+        struct.pack_into('<HHH', data, 4, weapon_type | (3 << 5) | (5 << 10), 1, 2)
+        data[16] = 17
+        m.u.mem_write(record, bytes(data))
+        model_calls.clear()
+        assert m.call(hooks[0x487454], 0, record) == 1
+        assert model_calls == [(7, 102), (8, 777 if weapon_type == 20 else 102)]
+        assert bytes(m.u.mem_read(record, 44)) == data, 'model lookup changed saved weapon'
+        model_calls.clear()
+        assert m.call(0x487454, 0, record) == 1
+        assert model_calls == [(7, 101), (8, 777 if weapon_type == 20 else 101)]
+
+        # Paid commit retains every donor byte, every base gameplay byte and
+        # both decoration lists. Undo never allocates another equipment entry.
+        data[8:10] = bytes(2)
+        struct.pack_into('<H', data, 4, weapon_type | (3 << 5))
+        donor = bytearray(reversed(range(44)))
+        struct.pack_into('<HHH', donor, 4, weapon_type | (5 << 5), 2, 0)
+        m.u.mem_write(record, bytes(data)); m.u.mem_write(donor_record, bytes(donor))
+        m.write32(m.symbols['weapon_mode'], 1)
+        m.write32(m.symbols['context_ui'], ui); m.write32(ui + 0x44, 0)
+        m.write32(m.symbols['phase'], 5)
+        m.write32(m.symbols['opened_base'], 10)
+        m.write32(m.symbols['opened_appearance'], 11)
+        refresh_calls.clear()
+        m.call(hooks[0x348f00], 0x02908000, 0, 10, 11)
+        expected = bytearray(data)
+        struct.pack_into('<HHH', expected, 4, weapon_type | (3 << 5) | (5 << 10), 1, 2)
+        assert bytes(m.u.mem_read(record, 44)) == expected
+        assert bytes(m.u.mem_read(donor_record, 44)) == donor
+        assert refresh_calls == [10]
+        # Undo remains selectable even with a full equipment box, rejects
+        # armor in Weapon Fusion, and stops accepting the weapon after Undo.
+        box = 0x02908000
+        m.u.mem_write(box + 0x35b80, bytes([255]) * (2000 * 8))
+        m.u.mem_write(box + 0x35b80, struct.pack('<H', 10))
+        m.call(hooks[0x349e6c], box, 0, 12, 0xffff)
+        assert bytes(m.u.mem_read(box + 0x399fc, 2000)) == bytes([1]) + bytes(1999)
+        assert m.call(hooks[0x348e24], box, 0, 0, 1) == 1
+        m.u.mem_write(record + 4, struct.pack('<H', 1))
+        assert m.call(hooks[0x348e24], box, 0, 0, 0) == 5
+        m.u.mem_write(record + 4, bytes(expected[4:6]))
+        assert m.call(hooks[0x3491e4], 0x02908000, 0, 10) == 0xffff
+        assert bytes(m.u.mem_read(record, 44)) == data
+        assert bytes(m.u.mem_read(donor_record, 44)) == donor
+        assert refresh_calls == [10, 10]
+        assert m.call(hooks[0x348e24], box, 0, 0, 0) == 5
+    print('Native weapon model and compiled transactions: all 14 hunter classes, base Kinsect, donor retention, decoration preservation and undo without duplication PASS')
+
 
 if __name__ == '__main__':
     main()

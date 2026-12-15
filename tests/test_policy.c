@@ -236,6 +236,36 @@ static void check_selection_bounds(void) {
 #undef TRY
 }
 
+static void check_weapons(void) {
+    make_catalog();
+    word(4, 3, 4);
+    for (unsigned i = 1; i < 3; ++i) {
+        size_t offset = 48 + i * 12;
+        word(offset, 100, 2); word(offset + 3, 32, 1); word(offset + 5, 0, 1); word(offset + 10, 6 + i, 2);
+    }
+    assert(fusion_catalog_parse(catalog, CATALOG_SIZE));
+    for (unsigned type = 1; type <= 24; ++type) {
+        FusionPiece piece = {0, 100, type, FUSION_RANK_UNKNOWN, 1};
+        assert(fusion_classify(&piece) == (type == 1 || type == 7 || type == 8));
+    }
+    word(48 + 12 + 10, 12, 2);
+    assert(!fusion_catalog_parse(catalog, CATALOG_SIZE));
+    FusionMaterial material = {1202, 2};
+    FusionSelection selection = {1202, 5};
+    FusionRecipe recipe = {150, 197, FUSION_LR, &material, 1};
+    FusionPlan plan;
+    for (unsigned type = 0; type <= 24; ++type) {
+        FusionPiece base = {1, 100, type, FUSION_LR, 1}, appearance = {2, 150, type, FUSION_LR, 1};
+        bool valid = (type >= 1 && type <= 5) || (type >= 7 && type <= 21 && type != 12);
+        assert(fusion_plan(&base, &appearance, 1, &recipe, &selection, 1, owned_ten, NULL, &plan) == valid);
+        appearance.slot = type == 7 ? 8 : 7;
+        assert(!fusion_plan(&base, &appearance, 1, &recipe, &selection, 1, owned_ten, NULL, &plan));
+        appearance.slot = type; appearance.rank = FUSION_HR;
+        assert(!fusion_plan(&base, &appearance, 1, &recipe, &selection, 1, owned_ten, NULL, &plan));
+    }
+    puts("weapon catalog namespaces, supported classes and rank/class rejection checks passed");
+}
+
 int main(void) {
     assert(!catalog_available());
     load_catalog();
@@ -244,5 +274,6 @@ int main(void) {
     check_level_intervals();
     check_policy();
     check_selection_bounds();
+    check_weapons();
     return 0;
 }

@@ -65,7 +65,8 @@ class ArmImage:
     def call(self,name,*args):
         sp=STACK+0xf000;self.u.reg_write(UC_ARM_REG_SP,sp);self.u.reg_write(UC_ARM_REG_LR,STOP)
         for i,v in enumerate(args[:4]):self.u.reg_write(UC_ARM_REG_R0+i,v)
-        self.u.emu_start(self.symbols.get(name,name),STOP+4,count=1000000)
+        self.u.emu_start(self.symbols.get(name,name),STOP+4,count=10000000)
+        assert self.u.reg_read(UC_ARM_REG_PC) == STOP, "ARM call exceeded its instruction budget"
         return self.u.reg_read(UC_ARM_REG_R0)
 
 def main():
@@ -95,6 +96,7 @@ def main():
         0x85fe10:0xe92d4010,0x8f0c70:0xe92d4800,0x8f02fc:0xe92d4830,
         0x8f085c:0xe92d4800,0x75bac0:0xe92d4070,0x75d2b4:0xe0800101,
         0x85e5bc:0xe92d41f0,0x85e794:0xe92d4830,0xa88238:0xe590200c,
+        0x349e6c:0xe92d4ff0,0x348e24:0xe92d4bf0,0x2daeb8:0xe1d000b4,0x487454:0xe92d4070,0x348f00:0xe92d47f0,0x3491e4:0xe92d4bf0,
         0x2db0b0:0xe92d4070,0x2db160:0xe92d4070,0x2db210:0xe92d4070,
     }
     def boot(patches=None):
@@ -110,9 +112,9 @@ def main():
         return image
     installed=boot()
     assert {'forge_onInit','forge_onUpdate'}<=installed.exports,'Forge lifecycle callbacks must be dynamic exports'
-    assert len(installed.hooks)==16,'stock image did not install all native hooks'
+    assert len(installed.hooks)==22,'stock image did not install all native hooks'
     installed.call('forge_onUpdate',0)
-    assert len(installed.hooks)==16,'later updates installed duplicate hooks'
+    assert len(installed.hooks)==22,'later updates installed duplicate hooks'
     # A real first-update peer accepts stock code, then installs its literal
     # jump before Fusion's second update. Exercise both callback orders.
     for order in (('fusion','peer'),('peer','fusion')):
@@ -128,7 +130,7 @@ def main():
                 image.write32(0x8f1ae8,0xe51ff004);image.write32(0x8f1aec,peer)
         assert not image.hooks,'Fusion did not wait for the full first callback round'
         image.call('forge_onUpdate',0)
-        assert len(image.hooks)==16,'first-update Windows peer blocked all Fusion hooks'
+        assert len(image.hooks)==22,'first-update Windows peer blocked all Fusion hooks'
         assert image.read32(0x8f1aec)==peer,'Fusion preflight altered the peer detour'
         assert image.originals[0]==(0x8f1ae8,peer),'Fusion bridge did not retain the previous detour'
         image.u.mem_map(0xf0100000,0x2000)
@@ -147,14 +149,14 @@ def main():
     failed.write32(0x85fcec,anchors[0x85fcec]);failed.call('forge_onUpdate',0)
     assert not failed.hooks,'failed preflight retried after the initialization boundary'
 
-    for target in (0x74fd94,0x74ff80,0x75bac0):
+    for target in (0x74fd94,0x74ff80,0x75bac0,0x2daeb8):
         assert not boot({target:(0xe51ff004,0x03201000)}).hooks,f'caller-sensitive conflict {target:x} installed partial fusion'
-    assert len(boot({0x8f1ae8:(0xe51ff004,0x03201000)}).hooks)==16,'Compendium-first smithy chain was rejected'
+    assert len(boot({0x8f1ae8:(0xe51ff004,0x03201000)}).hooks)==22,'Compendium-first smithy chain was rejected'
     for target in (0x340b7c,0x340d60,0x341060,0x860314,0x86549c,0x75bc7c,0x8f0c70,0x8f02fc,0x8f085c):
-        assert len(boot({target:(0xe51ff004,0x03201000)}).hooks)==16,f'safe entry chain {target:x} was rejected'
+        assert len(boot({target:(0xe51ff004,0x03201000)}).hooks)==22,f'safe entry chain {target:x} was rejected'
     for detour in (0xf0100000,0xf80ffffc):
-        assert len(boot({0x8f1ae8:(0xe51ff004,detour)}).hooks)==16,'verified Windows spill arena was rejected'
-        for target in (0x74fd94,0x74ff80,0x75bac0):
+        assert len(boot({0x8f1ae8:(0xe51ff004,detour)}).hooks)==22,'verified Windows spill arena was rejected'
+        for target in (0x74fd94,0x74ff80,0x75bac0,0x2daeb8):
             assert not boot({target:(0xe51ff004,detour)}).hooks,'spill arena bypassed caller-sensitive preflight'
     for words in ((0xe51ff004,0xf00ffffc),(0xe51ff004,0xf8100000),(0xe51ff004,0xf0100001),(0xe51ff004,0x031ffffc),(0xe51ff004,0x03e00000),(0xe51ff004,0x03200001),(0xea000000,0x03201000)):
         assert not boot({0x8f1ae8:words}).hooks,'foreign/unaligned hook bypassed version guard'
