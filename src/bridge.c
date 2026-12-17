@@ -12,11 +12,11 @@ typedef uint32_t (*Entry)(void);
 #define DECL(n) extern uint32_t fusion_entry_##n(void)
 DECL(0); DECL(1); DECL(2); DECL(3); DECL(4); DECL(5); DECL(6);
 DECL(7); DECL(8); DECL(9); DECL(10); DECL(11); DECL(12); DECL(13); DECL(14); DECL(15);
-DECL(16); DECL(17); DECL(18); DECL(19); DECL(20); DECL(21);
+DECL(16); DECL(17); DECL(18); DECL(19); DECL(20); DECL(21); DECL(22); DECL(23); DECL(24); DECL(25); DECL(26);
 static const Entry entries[]={fusion_entry_0,fusion_entry_1,fusion_entry_2,
     fusion_entry_3,fusion_entry_4,fusion_entry_5,fusion_entry_6,fusion_entry_7,
-    fusion_entry_8,fusion_entry_9,fusion_entry_10,fusion_entry_11,fusion_entry_12,fusion_entry_13,fusion_entry_14,fusion_entry_15,fusion_entry_16,fusion_entry_17,fusion_entry_18,fusion_entry_19,fusion_entry_20,fusion_entry_21};
-static struct { HostFn handler; uint32_t target,original; } hooks[22];
+    fusion_entry_8,fusion_entry_9,fusion_entry_10,fusion_entry_11,fusion_entry_12,fusion_entry_13,fusion_entry_14,fusion_entry_15,fusion_entry_16,fusion_entry_17,fusion_entry_18,fusion_entry_19,fusion_entry_20,fusion_entry_21,fusion_entry_22,fusion_entry_23,fusion_entry_24,fusion_entry_25,fusion_entry_26};
+static struct { HostFn handler; uint32_t target,original; } hooks[27];
 static unsigned registered;
 static uint8_t strings[256] __attribute__((aligned(8)));
 static uint32_t strings_used;
