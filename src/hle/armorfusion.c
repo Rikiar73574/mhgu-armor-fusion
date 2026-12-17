@@ -47,6 +47,11 @@
 #define FN_UNFUSE       0x3491e4u
 #define FN_REFRESH      0x34864cu
 #define FN_DRAW_VIEW    0xa88238u
+#define FN_PALICO_MODEL  0x4836e4u
+#define FN_PALICO_UPDATE 0x93c724u
+#define FN_PALICO_CLOSE  0x93bf94u
+#define FN_PALICO_DTOR   0x93baa0u
+#define FN_PALICO_DELETE 0x93bcd8u
 
 enum { COORDINATE_KEEP = (1u << 0) | (1u << 1) | (1u << 4) | (1u << 10) };
 
@@ -58,7 +63,7 @@ static uint32_t opened_zenny;
 static uint32_t coordinate_visibility, common_picker_ui, common_picker_visibility;
 static FusionPlan approved_plan;
 static uint32_t fusion_label, weapon_label, weapon_fuse_label, weapon_undo_label;
-static bool weapon_mode;
+static bool weapon_mode, palico_mode;
 static uint32_t fusion_question;
 static uint32_t smith_context;
 static FusionPiece opened_base, opened_appearance;
@@ -316,7 +321,7 @@ static int materials_poll(Cpu *c) {
 static void preview_lighting(Cpu *c, bool hide) {
     // Each preview owns ambient/directional lights for the shared paper model.
     // Leaving Smith's lights active requests an unsupported two-light shader.
-    uint32_t preview = LD32(parent_ui + 0x3210);
+    uint32_t preview = LD32(parent_ui + (palico_mode ? 0xdfc : 0x3210));
     for (unsigned i = 0; preview && i < 2; ++i) {
         uint32_t light = LD32(preview + 8 + 4 * i);
         if (!light) continue;
@@ -343,6 +348,7 @@ static void restore_parent(Cpu *c) {
     if (parent_live()) {
         preview_lighting(c, false);
         apply_mask(c, parent_ui, visible_children, FN_SHOW_CHILD);
+        if (palico_mode) { ST8(parent_ui + 0x751, 0); ST16(parent_ui + 0x754, 0); }
         ST8(parent_ui + 4, 0); // Native main-menu setup restores its hints/title.
     }
     parent_ui = visible_children = 0;
@@ -374,6 +380,49 @@ static bool pieces(Cpu *c, uint32_t ui, FusionPiece *base, FusionPiece *appearan
     *appearance = decode_piece(*appearance_record, appearance_index);
     return weapon_mode ? fusion_weapon_type(base->slot) && fusion_weapon_type(appearance->slot)
                        : base->slot >= 1 && base->slot <= 5 && appearance->slot >= 1 && appearance->slot <= 5;
+}
+
+// Palico equipment has no upgrade levels. Keep a distinct appearance-level
+// tag so Undo can distinguish our retained donor from legacy native fusion,
+// which consumed its donor. The base ID and base level are never changed.
+enum { PALICO_RETAINED = 31u << 10 };
+
+static bool palico_scope(void) {
+    return palico_mode && context_ui && context_ui == active_ui && LD32(context_ui + 0x44) == 1;
+}
+
+static uint32_t palico_metadata(Cpu *c, uint32_t record) {
+    if (!record || !LD16(record + 6)) return 0;
+    unsigned type = LD16(record + 4) & 31;
+    if (weapon_mode ? type != 22 : type != 23 && type != 24) return 0;
+    return guest_call4(c, 0x33c208, LD32(0x1a56b18), type, LD16(record + 6), 0);
+}
+
+static unsigned palico_rank(Cpu *c, uint32_t record) {
+    uint32_t data = palico_metadata(c, record);
+    if (!data) return 0;
+    unsigned rarity = guest_call4(c, LD32(LD32(data) + 0x1c), data, 0, 0, 0);
+    if (rarity < 3) return FUSION_LR;
+    if (rarity < 7) return FUSION_HR;
+    if (rarity < 10) return FUSION_G;
+    // Special Permit Palico equipment has separate IDs, not upgrade levels.
+    unsigned id = LD16(record + 6), type = LD16(record + 4) & 31;
+    if (rarity == 10) {
+        if (id >= (type == 22 ? 217u : 212u) && id <= (type == 22 ? 242u : 237u)) return FUSION_HR;
+        if (id >= (type == 22 ? 456u : 465u) && id <= (type == 22 ? 493u : 502u)) return FUSION_G;
+    }
+    return 0;
+}
+
+static bool palico_pair(Cpu *c, uint32_t base, uint32_t donor) {
+    unsigned rank = palico_rank(c, base);
+    if (!rank || rank != palico_rank(c, donor) ||
+        (LD16(base + 4) & 31) != (LD16(donor + 4) & 31)) return false;
+    if (!weapon_mode) return true;
+    uint32_t b = palico_metadata(c, base), d = palico_metadata(c, donor);
+    // Native Palico weapon cutting/blunt getter (vtable +0x124).
+    return guest_call4(c, LD32(LD32(b) + 0x124), b, 0, 0, 0) ==
+           guest_call4(c, LD32(LD32(d) + 0x124), d, 0, 0, 0);
 }
 
 static uint32_t inventory(void *context, uint16_t id) {
@@ -411,6 +460,11 @@ static bool snapshot(Cpu *c, uint32_t ui, FusionPiece *base, FusionPiece *appear
 static void validity(Cpu *c) {
     uint32_t record = c->r[1];
     fnhook_call_original(c, FN_VALID);
+    if (palico_scope()) {
+        if (palico_rank(c, record)) c->r[0] &= ~0x1au;
+        else c->r[0] |= 0x10;
+        return;
+    }
     if (scope() && record) {
         FusionPiece piece = decode_piece(record, 0);
         // Native 0x340bd8..bfc sets bit 0x08 only for the category unlock.
@@ -453,6 +507,10 @@ static void class_narrow(Cpu *c) { base_class(c, FN_CLASS_NARROW); }
 static void pair(Cpu *c) {
     uint32_t b = c->r[1], a = c->r[2];
     fnhook_call_original(c, FN_PAIR);
+    if (palico_scope()) {
+        if (!b || !a || !palico_pair(c, b, a)) c->r[0] |= 0x400;
+        return;
+    }
     if (!scope() || !b || !a) return;
     FusionPiece base = decode_piece(b, 0), appearance = decode_piece(a, 0);
     FusionRecipe recipe;
@@ -468,6 +526,17 @@ static void pair(Cpu *c) {
 
 static void quote(Cpu *c) {
     uint32_t output = LD32(c->r[13]);
+    if (palico_scope() && weapon_mode) {
+        uint32_t b = palico_metadata(c, c->r[1]), a = palico_metadata(c, c->r[2]);
+        unsigned cost = 0;
+        if (b && a) cost = 2 + guest_call4(c, LD32(LD32(b) + 0x1c), b, 0, 0, 0) +
+                                  guest_call4(c, LD32(LD32(a) + 0x1c), a, 0, 0, 0);
+        if (c->r[3]) ST32(c->r[3], cost * 500);
+        if (output) { ST16(output, LD32(LD32(0x1a3a820) + 24)); ST16(output + 2, cost); }
+        snprintf(G2H(fusion_question), 96,
+            "Offer %u Fusion Materials and %uz\r\nto fuse these Palico weapons?", cost, cost * 500);
+        c->r[0] = 0; return;
+    }
     if (scope() && weapon_mode) {
         FusionPiece base = decode_piece(c->r[1], 0), appearance = decode_piece(c->r[2], 0);
         FusionRecipe recipe;
@@ -483,15 +552,15 @@ static void quote(Cpu *c) {
 // The appearance weapon stays in the box. Only the two native appearance
 // fields change; decorations, bowgun customization and Kinsects stay intact.
 static void fuse(Cpu *c) {
-    if (!scope() || !weapon_mode) { fnhook_call_original(c, FN_FUSE); return; }
+    if (!(scope() && weapon_mode) && !palico_scope()) { fnhook_call_original(c, FN_FUSE); return; }
     uint32_t box = c->r[0], domain = c->r[1], index = c->r[2], donor_index = c->r[3];
-    if (phase != PAID || domain || index != opened_base.box_index || donor_index != opened_appearance.box_index)
+    if (phase != PAID || domain != (unsigned)palico_mode || index != opened_base.box_index || donor_index != opened_appearance.box_index)
         FATAL("weapon fusion: equipment commit without approved payment");
-    uint32_t base = guest_call4(c, FN_BOX_RECORD, box, 0, index, 0);
-    uint32_t donor = guest_call4(c, FN_BOX_RECORD, box, 0, donor_index, 0);
+    uint32_t base = guest_call4(c, FN_BOX_RECORD, box, domain, index, 0);
+    uint32_t donor = guest_call4(c, FN_BOX_RECORD, box, domain, donor_index, 0);
     ST16(base + 8, LD16(donor + 6));
-    ST16(base + 4, (LD16(base + 4) & ~0x7c00u) | ((LD16(donor + 4) << 5) & 0x7c00u));
-    guest_call4(c, FN_REFRESH, box, 0, index, 0);
+    ST16(base + 4, (LD16(base + 4) & ~0x7c00u) | (palico_mode ? PALICO_RETAINED : ((LD16(donor + 4) << 5) & 0x7c00u)));
+    guest_call4(c, FN_REFRESH, box, domain, index, 0);
     phase = IDLE; c->r[0] = 0;
 }
 
@@ -499,20 +568,27 @@ static bool weapon_undoable(Cpu *c, uint32_t box, unsigned row) {
     // Native Undo uses the sorted box index. It needs no free slot: the
     // appearance weapon was retained rather than consumed.
     uint32_t index = LD16(box + 0x35b80 + row * 8);
-    uint32_t record = index < 2000 ? guest_call4(c, FN_BOX_RECORD, box, 0, index, 0) : 0;
+    uint32_t record = index < 2000 ? guest_call4(c, FN_BOX_RECORD, box, palico_mode, index, 0) : 0;
+    if (palico_scope()) {
+        if (!record || !palico_rank(c, record) || !LD16(record + 8)) return false;
+        // Legacy armor fusion consumed its donor, so native Undo still needs
+        // a free box slot to return it. Our tagged fusions need no spare slot.
+        return (LD16(record + 4) & 0x7c00u) == PALICO_RETAINED ||
+            guest_call4(c, 0x342a38, box, 1, 0, 0) != 0;
+    }
     FusionPiece piece = record ? decode_piece(record, index) : (FusionPiece){0};
     return record && fusion_weapon_type(piece.slot) && fusion_classify(&piece) && LD16(record + 8);
 }
 
 static void unfuse_valid(Cpu *c) {
-    if (scope() && weapon_mode && !c->r[1] && c->r[2] < 2000)
+    if (((scope() && weapon_mode && !c->r[1]) || (palico_scope() && c->r[1] == 1)) && c->r[2] < 2000)
         c->r[0] = weapon_undoable(c, c->r[0], c->r[2]) ? 1 : 5;
     else fnhook_call_original(c, FN_UNFUSE_VALID);
 }
 
 static void selectable(Cpu *c) {
     uint32_t box = c->r[0];
-    bool weapons = scope() && weapon_mode && !c->r[1] && c->r[2] == 12;
+    bool weapons = ((scope() && weapon_mode && !c->r[1]) || (palico_scope() && c->r[1] == 1)) && c->r[2] == 12;
     fnhook_call_original(c, FN_SELECTABLE);
     if (weapons)
         for (unsigned i = 0; i < 2000; ++i) ST8(box + 0x399fc + i, weapon_undoable(c, box, i));
@@ -520,36 +596,47 @@ static void selectable(Cpu *c) {
 
 static void unfuse(Cpu *c) {
     uint32_t box = c->r[0], domain = c->r[1], index = c->r[2];
-    uint32_t record = domain == 0 ? guest_call4(c, FN_BOX_RECORD, box, domain, index, 0) : 0;
-    if (record && fusion_weapon_type(LD16(record + 4) & 31)) {
+    uint32_t record = domain <= 1 && index < 2000 ? guest_call4(c, FN_BOX_RECORD, box, domain, index, 0) : 0;
+    unsigned type = record ? LD16(record + 4) & 31 : 0;
+    if (record && ((!domain && fusion_weapon_type(type)) ||
+        (domain == 1 && type >= 22 && type <= 24 && (LD16(record + 4) & 0x7c00u) == PALICO_RETAINED))) {
         // Never call native separation for weapons: it would create a second
         // copy of the appearance weapon, without its weapon-specific data.
         ST16(record + 8, 0);
         ST16(record + 4, LD16(record + 4) & ~0x7c00u);
         guest_call4(c, FN_REFRESH, box, domain, index, 0);
-        c->r[0] = 0xffff;
+        if (palico_scope()) {
+            uint32_t preview = LD32(context_ui + 0x74);
+            if (preview) { ST32(preview + 0x48, type); ST32(preview + 0x4c, LD16(record + 6)); }
+        }
+        // The native Palico result grid selects this index after Undo.
+        c->r[0] = domain == 1 ? index : 0xffff;
     } else fnhook_call_original(c, FN_UNFUSE);
 }
 
 static void preview_type(Cpu *c) {
-    if (weapon_mode && scope() && (c->r[14] == 0x8646f4 || c->r[14] == 0x864714) &&
-        c->r[0] && fusion_weapon_type(LD16(c->r[0] + 4) & 31)) {
+    unsigned type = c->r[0] ? LD16(c->r[0] + 4) & 31 : 0;
+    if (weapon_mode && (c->r[14] == 0x8646f4 || c->r[14] == 0x864714) &&
+        ((scope() && fusion_weapon_type(type)) || (palico_scope() && type == 22))) {
         c->r[0] = 1;
     } else fnhook_call_original(c, FN_IS_ARMOR);
 }
 
-static void weapon_model(Cpu *c) {
+static void equipment_model(Cpu *c, uint32_t target, bool palico) {
     uint32_t record = c->r[1];
-    if (record && fusion_weapon_type(LD16(record + 4) & 31) && LD16(record + 8)) {
+    if (record && (palico ? (LD16(record + 4) & 31) == 22 : fusion_weapon_type(LD16(record + 4) & 31)) && LD16(record + 8)) {
         // This routine only chooses model IDs. Its Glaive branch still reads
         // the BASE Kinsect from +0x10. No gameplay lookup sees the copy.
         uint16_t copy[22] __attribute__((aligned(4)));
         memcpy(copy, G2H(record), sizeof copy);
         copy[3] = copy[4];
         c->r[1] = (uint32_t)(uintptr_t)copy;
-        fnhook_call_original(c, FN_WEAPON_MODEL);
-    } else fnhook_call_original(c, FN_WEAPON_MODEL);
+        fnhook_call_original(c, target);
+    } else fnhook_call_original(c, target);
 }
+
+static void weapon_model(Cpu *c) { equipment_model(c, FN_WEAPON_MODEL, false); }
+static void palico_model(Cpu *c) { equipment_model(c, FN_PALICO_MODEL, true); }
 
 static void picker_visibility(Cpu *c, bool hide) {
     if (hide) {
@@ -598,6 +685,21 @@ static bool final_question(Cpu *c) {
 }
 
 static void confirmation(Cpu *c) {
+    if (palico_scope() && c->r[14] == 0x860e7c) {
+        fnhook_call_original(c, FN_CONFIRM);
+        if (c->r[0] != 1) return;
+        uint32_t box = LD32(G_EQUIP_BOX), ui = context_ui;
+        unsigned bi = LD32(ui + 0x84), ai = LD32(ui + 0x88);
+        if (!box || bi >= 1000 || ai >= 1000) { c->r[0] = 2; return; }
+        uint32_t b = guest_call4(c, FN_BOX_RECORD, box, 1, bi, 0);
+        uint32_t a = guest_call4(c, FN_BOX_RECORD, box, 1, ai, 0);
+        if (!parent_live() || bi == ai || !b || !a || !palico_pair(c, b, a) ||
+            !guest_call4(c, FN_ZENNY_CHECK, LD32(G_PLAYER_DATA), LD32(ui + 0x48), 0, 0) ||
+            inventory(c, LD16(ui + 0x7c)) < LD16(ui + 0x7e)) { c->r[0] = 2; return; }
+        opened_base = decode_piece(b, bi); opened_appearance = decode_piece(a, ai);
+        if (native_pair(c, ui, &opened_base, &opened_appearance, b, a) != 1) { c->r[0] = 2; return; }
+        phase = APPROVED; return;
+    }
     if (!scope() || c->r[14] != 0x860e7c) { fnhook_call_original(c, FN_CONFIRM); return; }
     if (!parent_live()) {
         materials_cancel(c, false);
@@ -670,6 +772,10 @@ static void confirmation(Cpu *c) {
 }
 
 static void consume(Cpu *c) {
+    if (palico_scope() && c->r[14] == 0x860eb0) {
+        if (phase != APPROVED) FATAL("Palico fusion: payment without confirmation");
+        fnhook_call_original(c, FN_CONSUME); phase = PAID; return;
+    }
     if (!scope() || c->r[14] != 0x860eb0) { fnhook_call_original(c, FN_CONSUME); return; }
     // Confirmation and this call execute synchronously on the guest game
     // thread. Every deduction was checked immediately before the native fee.
@@ -685,7 +791,13 @@ static void update(Cpu *c) {
     static uint32_t trace_ui, trace_state, trace_mode;
     uint32_t ui = c->r[0], previous = context_ui;
     context_ui = ui;
-    fnhook_call_original(c, FN_UPDATE);
+    uint32_t input = LD32(G_INPUT);
+    if (ui == active_ui && palico_mode && LD8(ui + 4) == 1 &&
+        input && (LD32(input + 0x6bfc) & CONFIRM_BUTTON)) {
+        unsigned undo = LD8(ui + 0x155) != 0;
+        ST8(ui + 0x64, undo ? 3 : 2);
+        guest_call4(c, undo ? 0x8608d4 : 0x8607f0, ui, 0, 0, 0);
+    } else fnhook_call_original(c, FN_UPDATE);
     if (trace && ui == active_ui && (trace_ui != ui || trace_state != LD32(ui + 4) || trace_mode != LD32(ui + 0x44))) {
         trace_ui = ui; trace_state = LD32(ui + 4); trace_mode = LD32(ui + 0x44);
         LOG("[armor-fusion] native UI %x state %x mode %u\n", ui, trace_state, trace_mode);
@@ -723,7 +835,7 @@ static void update(Cpu *c) {
     context_ui = previous;
 }
 
-static void smith_update(Cpu *c) {
+static void forge_update(Cpu *c, bool palico) {
     uint32_t ui = c->r[0];
     uint32_t input = LD32(G_INPUT);
     bool confirm = input && (LD32(input + 0x6bfc) & 0x2000);
@@ -733,7 +845,8 @@ static void smith_update(Cpu *c) {
         // Only the suspended forge's update waits for that child to close.
         return;
     }
-    unsigned row = LD8(ui + 0x1f71) + LD8(ui + 0x1f72) * LD16(ui + 0x1f74);
+    unsigned selector = palico ? 0x751 : 0x1f71;
+    unsigned row = LD8(ui + selector) + LD8(ui + selector + 1) * LD16(ui + selector + 3);
     if (LD8(ui + 4) == 1 && (row == 4 || row == 5) && confirm) {
         if (open_latched) return;
         open_latched = true;
@@ -746,7 +859,7 @@ static void smith_update(Cpu *c) {
             parent_facility_flags[0] = LD8(parent_facility + 0x198);
             parent_facility_flags[1] = LD8(parent_facility + 0x199);
         }
-        weapon_mode = row == 5;
+        weapon_mode = row == 5; palico_mode = palico;
         suspend_parent(c, ui);
         uint32_t tasks = LD32(G_TASK_SYSTEM);
         active_ui = tasks ? guest_call4(c, FN_ALLOCATE, 0x200, 0x10, 0, 0) : 0;
@@ -769,44 +882,63 @@ static void smith_update(Cpu *c) {
         if (trace) LOG("[armor-fusion] forge %x opened native fusion UI %x\n", ui, active_ui);
         return;
     }
+    if (palico && LD8(ui + 4) == 1 && input &&
+        !(LD32(input + 0x6bfc) & (CONFIRM_BUTTON | BACK))) {
+        // The native help table has four entries. Navigate the extended list
+        // without indexing that table with either added row.
+        guest_call4(c, 0x74ee98, ui + 0x744,
+            LD32(input + 0x6bfc) | LD32(input + 0x6c34), 0, 0);
+        return;
+    }
     smith_context = ui;
-    fnhook_call_original(c, FN_SMITH_UPDATE);
+    fnhook_call_original(c, palico ? FN_PALICO_UPDATE : FN_SMITH_UPDATE);
     smith_context = 0;
     if (LD8(ui + 4) == 1) {
-        if (trace && LD16(ui + 0x1f78) != 6) LOG("[armor-fusion] added forge menu row at %x\n", ui);
-        if (LD8(ui + 0x1f72) != 6 || LD16(ui + 0x1f78) != 6) ST16(ui + 0x1f74, 0);
-        ST8(ui + 0x1f72, 6);
-        ST16(ui + 0x1f76, 1);
-        ST16(ui + 0x1f78, 6);
-        // The native list model has layouts for 4/7/5/2 rows (types 7/8/9/10).
-        // Six selectable rows use the seven-row model with its last row hidden.
-        ST16(ui + 0x2d14, 8);
-        ST32(ui + 0x2d38, 1);
-        ST32(ui + 0x2d3c, fusion_label);
-        ST32(ui + 0x2d40, 1); ST32(ui + 0x2d44, weapon_label);
-        ST32(ui + 0x2d48, 0);
+        if (LD8(ui + selector + 1) != 6 || LD16(ui + selector + 7) != 6)
+            ST16(ui + selector + 3, 0);
+        ST8(ui + selector + 1, 6);
+        ST16(ui + selector + 5, 1); ST16(ui + selector + 7, 6);
+        uint32_t model = ui + (palico ? 0x1190 : 0x2d14);
+        ST16(model, palico ? 5 : 8);
+        // Palico's four-row icon table cannot describe the two added actions.
+        // The native text-only command style supports all six labels safely.
+        if (palico) ST16(model + 2, 0);
+        ST32(model + 0x24, 1); ST32(model + 0x28, fusion_label);
+        ST32(model + 0x2c, 1); ST32(model + 0x30, weapon_label);
+        ST32(model + 0x34, 0);
     }
 }
 
+static void smith_update(Cpu *c) { forge_update(c, false); }
+static void palico_update(Cpu *c) { forge_update(c, true); }
+
 static void dialog_text(Cpu *c) {
+    if (active_ui && palico_mode && c->r[1] == 1 && c->r[2] == 37 && c->r[3] == 66) {
+        c->r[0] = (uint32_t)(uintptr_t)"Fusion undone. Both items are in your Palico Equipment Box.";
+        return;
+    }
     if (active_ui && weapon_mode && c->r[1] == 1 && c->r[2] == 37) {
         const char *text = NULL;
         switch (c->r[3]) {
+        case 43: if (palico_mode) text = G2H(fusion_question); break;
         case 19: text = "Fuse Weapons"; break;
         case 20: text = "Undo Weapon Fusion"; break;
-        case 23: text = "Choose a base weapon. Its stats and Kinsect will stay the same."; break;
-        case 24: case 25: case 26: case 27: text = "Choose a supported hunter weapon."; break;
+        case 23: text = palico_mode ? "Choose a base Palico weapon. Its stats will stay the same." :
+            "Choose a base weapon. Its stats and Kinsect will stay the same."; break;
+        case 24: case 25: case 26: case 27: text = palico_mode ? "Choose a supported Palico weapon." : "Choose a supported hunter weapon."; break;
         case 28: text = "Undo this weapon's current fusion first."; break;
         case 30: case 40: case 41: case 42:
             text = "Choose an appearance weapon. It will stay in your Equipment Box."; break;
         case 31: case 32: case 33: case 34: case 35: case 77:
-            text = "Choose the same weapon class and LR, HR or G tier as the base."; break;
+            text = palico_mode ? "Choose the same attack type and LR, HR or G tier as the base." :
+            "Choose the same weapon class and LR, HR or G tier as the base."; break;
         case 36: case 37: text = "Choose a different weapon appearance."; break;
         case 61: case 62: text = "Choose the Weapon Fusion to undo."; break;
         case 64: text = "Remove this weapon's fused appearance?"; break;
         case 65: text = "Weapon Fusion undone. Both weapons remain in your Equipment Box."; break;
         case 67: text = "Undo this appearance weapon's current fusion first."; break;
-        case 73: text = "Change a weapon's appearance using monster materials and zenny."; break;
+        case 73: text = palico_mode ? "Change a Palico weapon's appearance using Fusion Materials and zenny." :
+            "Change a weapon's appearance using monster materials and zenny."; break;
         case 74: text = "Remove a fused weapon appearance. No weapon is consumed or created."; break;
         }
         if (text) { c->r[0] = (uint32_t)(uintptr_t)text; return; }
@@ -879,6 +1011,9 @@ static void abort_child(Cpu *c) {
 static void smith_close(Cpu *c) { abort_child(c); fnhook_call_original(c, FN_SMITH_CLOSE); }
 static void smith_dtor(Cpu *c) { abort_child(c); fnhook_call_original(c, FN_SMITH_DTOR); }
 static void smith_delete(Cpu *c) { abort_child(c); fnhook_call_original(c, FN_SMITH_DELETE); }
+static void palico_close(Cpu *c) { abort_child(c); fnhook_call_original(c, FN_PALICO_CLOSE); }
+static void palico_dtor(Cpu *c) { abort_child(c); fnhook_call_original(c, FN_PALICO_DTOR); }
+static void palico_delete(Cpu *c) { abort_child(c); fnhook_call_original(c, FN_PALICO_DELETE); }
 
 void armorfusion_init(void) {
     trace = false; // Optional host environment tracing is not part of the NRO ABI.
@@ -921,6 +1056,17 @@ void armorfusion_init(void) {
     fusion_question = hle_alloc(96);
     memcpy(G2H(fusion_question), "Choose monster materials to fuse these armor pieces?",
         sizeof "Choose monster materials to fuse these armor pieces?");
+    if (fusion_entry_matches(FN_PALICO_UPDATE, 0xe92d47f0, false) &&
+        fusion_entry_matches(FN_PALICO_CLOSE, 0xe92d4800, false) &&
+        fusion_entry_matches(FN_PALICO_DTOR, 0xe92d48f0, false) &&
+        fusion_entry_matches(FN_PALICO_DELETE, 0xe92d4800, false) &&
+        fusion_entry_matches(FN_PALICO_MODEL, 0xe92d48f0, false)) {
+        fnhook_set(FN_PALICO_MODEL, hle_register("armorfusion:palico_model", palico_model));
+        fnhook_set(FN_PALICO_UPDATE, hle_register("armorfusion:palico", palico_update));
+        fnhook_set(FN_PALICO_CLOSE, hle_register("armorfusion:palico_close", palico_close));
+        fnhook_set(FN_PALICO_DTOR, hle_register("armorfusion:palico_dtor", palico_dtor));
+        fnhook_set(FN_PALICO_DELETE, hle_register("armorfusion:palico_delete", palico_delete));
+    } else LOG("[armor-fusion] unsupported Palico forge; Palico hooks not installed\n");
     fnhook_set(FN_SMITH_UPDATE, hle_register("armorfusion:smith", smith_update));
     fnhook_set(FN_UPDATE, hle_register("armorfusion:update", update));
     fnhook_set(FN_CLOSE, hle_register("armorfusion:close", close_ui));
